@@ -1,22 +1,21 @@
-name: Build APK
+name: Build release APK
 
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: yurist-rk
     steps:
       - uses: actions/checkout@v4
 
       - name: Unpack project
-        working-directory: .
-        run: unzip -q yurist-rk.zip
+        run: unzip -q -o yurist-rk.zip
 
       - uses: actions/setup-node@v4
         with:
@@ -29,33 +28,60 @@ jobs:
 
       - name: Tests (calculators and documents)
         run: node tests/core.test.js && node tests/docs.test.js
+        working-directory: yurist-rk
 
       - name: Install dependencies
         run: npm install
+        working-directory: yurist-rk
 
       - name: Create Android project
         run: npx cap add android
+        working-directory: yurist-rk
 
       - name: Permissions for reminders
         run: |
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />\n    <application#' "$M"
           grep -n "uses-permission" "$M"
+        working-directory: yurist-rk
 
       - name: App icon (from icon-res)
-        run: |
-          cp -r icon-res/. android/app/src/main/res/
-          ls android/app/src/main/res/mipmap-xxxhdpi
+        run: cp -r icon-res/. android/app/src/main/res/
+        working-directory: yurist-rk
 
       - name: Sync web assets
         run: npx cap sync android
+        working-directory: yurist-rk
 
-      - name: Build debug APK
+      - name: Sign release with the permanent key
+        run: node scripts/sign-release.js
+        working-directory: yurist-rk
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
         working-directory: yurist-rk/android
-        run: ./gradlew assembleDebug --no-daemon
 
-      - name: Upload APK
+      - name: Check signature
+        continue-on-error: true
+        run: |
+          APK=yurist-rk/android/app/build/outputs/apk/release/app-release.apk
+          ls -l "$APK"
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$APK" | head -5
+
+      - name: Read version
+        id: ver
+        run: echo "v=$(node -p "require('./yurist-rk/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK (artifact)
         uses: actions/upload-artifact@v4
         with:
-          name: yurist-rk-apk
-          path: yurist-rk/android/app/build/outputs/apk/debug/app-debug.apk
+          name: yurist-rk-release-apk
+          path: yurist-rk/android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp yurist-rk/android/app/build/outputs/apk/release/app-release.apk Yurist-RK.apk
+          TAG="v${{ steps.ver.outputs.v }}-build${{ github.run_number }}"
+          gh release create "$TAG" Yurist-RK.apk --title "Юрист РК ${{ steps.ver.outputs.v }} (сборка ${{ github.run_number }})" --notes "Релизная сборка. Ставится поверх предыдущей версии, данные сохраняются."
